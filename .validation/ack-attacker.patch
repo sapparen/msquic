@@ -25,6 +25,7 @@ index 564b63040..7d1348cd9 100644
 --- a/src/tools/sample/sample.c
 +++ b/src/tools/sample/sample.c
 @@ -920,7 +920,8 @@ ClientConnectionCallback(
+ //
  BOOLEAN
  ClientLoadConfiguration(
 -    BOOLEAN Unsecure
