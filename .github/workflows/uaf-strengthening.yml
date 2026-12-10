@@ -84,15 +84,68 @@ jobs:
             "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no \
             2>&1 | tee evidence/control-clear.log
 
-      - name: Test immediate same-type heap reuse and stale-pointer read
+      - name: Primary gate - default allocator stale-pointer read
         shell: bash
         run: |
           set -euo pipefail
           FILTER='Basic.AutoAcceptLastConnectionAfterPeerShutdown'
           observed=0
-          : > evidence/reuse-read-attempts.txt
+          : > evidence/default-reuse-read-attempts.txt
+          for attempt in $(seq 1 20); do
+            log="evidence/default-reuse-read-${attempt}.log"
+            set +e
+            env MSQUIC_RESEARCH_HEAP_REUSE=1 \
+                "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no \
+                > "$log" 2>&1
+            status=$?
+            set -e
+            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/default-reuse-read-attempts.txt
+            cat "$log"
+            test "$status" -eq 0
+            if grep -Fq '[REUSE-OBSERVED]' "$log" && grep -Fq '[REUSE-READ]' "$log"; then
+              observed=1
+              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/default-reuse-read-result.txt
+              break
+            fi
+          done
+          printf 'DEFAULT_REUSE_READ_OBSERVED=%s\n' "$observed" | tee -a evidence/default-reuse-read-result.txt
+
+      - name: Primary gate - default allocator stale-pointer shutdown
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILTER='Basic.AutoAcceptLastConnectionAfterPeerShutdown'
+          observed=0
+          : > evidence/default-reuse-shutdown-attempts.txt
+          for attempt in $(seq 1 20); do
+            log="evidence/default-reuse-shutdown-${attempt}.log"
+            set +e
+            env MSQUIC_RESEARCH_HEAP_REUSE=1 \
+                MSQUIC_RESEARCH_HEAP_REUSE_SHUTDOWN=1 \
+                "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no \
+                > "$log" 2>&1
+            status=$?
+            set -e
+            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/default-reuse-shutdown-attempts.txt
+            cat "$log"
+            test "$status" -eq 0
+            if grep -Fq '[REUSE-OBSERVED]' "$log" && grep -Fq '[REUSE-IMPACT]' "$log"; then
+              observed=1
+              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/default-reuse-shutdown-result.txt
+              break
+            fi
+          done
+          printf 'DEFAULT_REUSE_SHUTDOWN_OBSERVED=%s\n' "$observed" | tee -a evidence/default-reuse-shutdown-result.txt
+
+      - name: Diagnostic only - allocator-assisted stale-pointer read
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILTER='Basic.AutoAcceptLastConnectionAfterPeerShutdown'
+          observed=0
+          : > evidence/tuned-reuse-read-attempts.txt
           for attempt in $(seq 1 10); do
-            log="evidence/reuse-read-${attempt}.log"
+            log="evidence/tuned-reuse-read-${attempt}.log"
             set +e
             env MALLOC_ARENA_MAX=1 \
                 GLIBC_TUNABLES=glibc.malloc.tcache_count=64 \
@@ -101,26 +154,26 @@ jobs:
                 > "$log" 2>&1
             status=$?
             set -e
-            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/reuse-read-attempts.txt
+            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/tuned-reuse-read-attempts.txt
             cat "$log"
             test "$status" -eq 0
             if grep -Fq '[REUSE-OBSERVED]' "$log" && grep -Fq '[REUSE-READ]' "$log"; then
               observed=1
-              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/reuse-read-result.txt
+              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/tuned-reuse-read-result.txt
               break
             fi
           done
-          printf 'REUSE_READ_OBSERVED=%s\n' "$observed" | tee -a evidence/reuse-read-result.txt
+          printf 'TUNED_REUSE_READ_OBSERVED=%s\n' "$observed" | tee -a evidence/tuned-reuse-read-result.txt
 
-      - name: Test stale-pointer shutdown of replacement connection
+      - name: Diagnostic only - allocator-assisted stale-pointer shutdown
         shell: bash
         run: |
           set -euo pipefail
           FILTER='Basic.AutoAcceptLastConnectionAfterPeerShutdown'
           observed=0
-          : > evidence/reuse-shutdown-attempts.txt
+          : > evidence/tuned-reuse-shutdown-attempts.txt
           for attempt in $(seq 1 10); do
-            log="evidence/reuse-shutdown-${attempt}.log"
+            log="evidence/tuned-reuse-shutdown-${attempt}.log"
             set +e
             env MALLOC_ARENA_MAX=1 \
                 GLIBC_TUNABLES=glibc.malloc.tcache_count=64 \
@@ -130,16 +183,16 @@ jobs:
                 > "$log" 2>&1
             status=$?
             set -e
-            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/reuse-shutdown-attempts.txt
+            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/tuned-reuse-shutdown-attempts.txt
             cat "$log"
             test "$status" -eq 0
             if grep -Fq '[REUSE-OBSERVED]' "$log" && grep -Fq '[REUSE-IMPACT]' "$log"; then
               observed=1
-              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/reuse-shutdown-result.txt
+              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/tuned-reuse-shutdown-result.txt
               break
             fi
           done
-          printf 'REUSE_SHUTDOWN_OBSERVED=%s\n' "$observed" | tee -a evidence/reuse-shutdown-result.txt
+          printf 'TUNED_REUSE_SHUTDOWN_OBSERVED=%s\n' "$observed" | tee -a evidence/tuned-reuse-shutdown-result.txt
 
       - name: Summarize objective result boundary
         if: always()
@@ -150,9 +203,14 @@ jobs:
             echo 'BASELINE_VECTOR=CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H'
             echo 'BASELINE_REACH=R4_MULTI_INSTANCE'
             cat evidence/baseline-status.txt 2>/dev/null || true
-            tail -n 1 evidence/reuse-read-result.txt 2>/dev/null || echo 'REUSE_READ_OBSERVED=unknown'
-            tail -n 1 evidence/reuse-shutdown-result.txt 2>/dev/null || echo 'REUSE_SHUTDOWN_OBSERVED=unknown'
+            tail -n 1 evidence/default-reuse-read-result.txt 2>/dev/null || echo 'DEFAULT_REUSE_READ_OBSERVED=unknown'
+            tail -n 1 evidence/default-reuse-shutdown-result.txt 2>/dev/null || echo 'DEFAULT_REUSE_SHUTDOWN_OBSERVED=unknown'
+            tail -n 1 evidence/tuned-reuse-read-result.txt 2>/dev/null || echo 'TUNED_REUSE_READ_OBSERVED=unknown'
+            tail -n 1 evidence/tuned-reuse-shutdown-result.txt 2>/dev/null || echo 'TUNED_REUSE_SHUTDOWN_OBSERVED=unknown'
+            echo 'TUNED_ALLOCATOR_RESULTS_CANNOT_SUPPORT_CVSS_OR_REACH_CHANGE=true'
+            echo 'STRICT_UPLIFT_GATE=Default allocator observation plus an independently supported automatic product dereference and an objective CVSS or Reach increase.'
             echo 'CLAIM_BOUNDARY=Heap reuse may strengthen cross-connection availability evidence, but does not by itself establish confidentiality, integrity, scope change, R5, or a higher CVSS Base score.'
+            echo 'DRIVE_UPDATE_POLICY=No canonical report update unless the strict uplift gate is independently satisfied.'
           } | tee evidence/objective-result.txt
 
       - name: Upload raw research evidence
