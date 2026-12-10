@@ -12,12 +12,27 @@ permissions:
 jobs:
   validate-availability:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           fetch-depth: 0
+
+      - name: Build pinned OpenSSL 3.5 runtime
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/openssl-msquic"
+          cd submodules/openssl
+          ./Configure \
+            --prefix="$prefix" \
+            --openssldir="$prefix/ssl" \
+            shared no-tests
+          make -j2
+          make install_sw
+          "$prefix/bin/openssl" version -a | tee "$GITHUB_WORKSPACE/openssl-version.txt"
+          find "$prefix" -maxdepth 3 -type f \( -name 'libssl.so*' -o -name 'libcrypto.so*' \) -print \
+            | tee "$GITHUB_WORKSPACE/openssl-libraries.txt"
 
       - name: Prepare clean server and patched peer trees
         run: |
@@ -32,6 +47,10 @@ jobs:
           git apply "$GITHUB_WORKSPACE/.validation/ack-attacker.patch"
 
       - name: Build unmodified server and patched peer
+        env:
+          OPENSSL_ROOT_DIR: ${{ runner.temp }}/openssl-msquic
+          CMAKE_PREFIX_PATH: ${{ runner.temp }}/openssl-msquic
+          PKG_CONFIG_PATH: ${{ runner.temp }}/openssl-msquic/lib64/pkgconfig:${{ runner.temp }}/openssl-msquic/lib/pkgconfig
         run: |
           set -euo pipefail
           for tree in "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"; do
@@ -41,7 +60,9 @@ jobs:
               -DQUIC_BUILD_TOOLS=ON \
               -DQUIC_BUILD_SHARED=ON \
               -DQUIC_TLS_LIB=openssl \
-              -DQUIC_USE_EXTERNAL_OPENSSL=ON
+              -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+              -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+              -DOPENSSL_USE_STATIC_LIBS=OFF
             cmake --build "$tree/build-release" -j2 --target quicsample
           done
 
@@ -49,6 +70,7 @@ jobs:
         id: replay
         continue-on-error: true
         env:
+          MSQUIC_RESEARCH_OPENSSL_ROOT: ${{ runner.temp }}/openssl-msquic
           MSQUIC_RESEARCH_MEMORY_LIMIT: 80m
           MSQUIC_RESEARCH_CLIENTS: 20
           MSQUIC_RESEARCH_DURATION: 75
@@ -60,6 +82,7 @@ jobs:
             "$RUNNER_TEMP/msquic-attacker" \
             "$GITHUB_WORKSPACE/evidence-ack-availability"
           status=$?
+          mkdir -p evidence-ack-availability
           echo "runner_exit=$status" | tee evidence-ack-availability/runner-exit.txt
           exit "$status"
 
@@ -67,11 +90,14 @@ jobs:
         if: always()
         run: |
           mkdir -p evidence-ack-availability
+          cp openssl-version.txt evidence-ack-availability/ 2>/dev/null || true
+          cp openssl-libraries.txt evidence-ack-availability/ 2>/dev/null || true
           {
-            echo "TARGET_REVISION=$(git rev-parse HEAD^)"
+            echo "TARGET_REVISION=52cd4a7521c767edb4f94407e45c4f8db59e017d"
             echo "VALIDATION_COMMIT=$(git rev-parse HEAD)"
             echo "SERVER_TREE=unmodified pinned source"
             echo "ATTACKER_TREE=pinned source plus .validation/ack-attacker.patch"
+            echo "OPENSSL_SOURCE=submodules/openssl commit $(git -C submodules/openssl rev-parse HEAD)"
             echo "CLAIM_GATE=A:H only if matched control remains serviceable and attack is OOM-killed after legitimate success"
           } > evidence-ack-availability/provenance.txt
           cat evidence-ack-availability/verdict.txt 2>/dev/null || true

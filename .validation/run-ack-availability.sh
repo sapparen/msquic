@@ -9,6 +9,7 @@ memory_limit=${MSQUIC_RESEARCH_MEMORY_LIMIT:-80m}
 client_count=${MSQUIC_RESEARCH_CLIENTS:-20}
 duration=${MSQUIC_RESEARCH_DURATION:-75}
 health_interval=${MSQUIC_RESEARCH_HEALTH_INTERVAL:-5}
+openssl_root=${MSQUIC_RESEARCH_OPENSSL_ROOT:-}
 
 server_bin_dir="$server_dir/build-release/bin/Release"
 attacker_bin_dir="$attacker_dir/build-release/bin/Release"
@@ -22,7 +23,32 @@ for path in "$server_bin" "$attacker_bin"; do
     test -x "$path" || { echo "missing executable: $path" >&2; exit 1; }
 done
 
-openssl req -x509 -newkey rsa:2048 -nodes \
+openssl_lib_dir=""
+if [[ -n "$openssl_root" ]]; then
+    for candidate in "$openssl_root/lib64" "$openssl_root/lib"; do
+        if [[ -d "$candidate" ]]; then
+            openssl_lib_dir=$candidate
+            break
+        fi
+    done
+    test -n "$openssl_lib_dir" || {
+        echo "could not locate OpenSSL runtime libraries below $openssl_root" >&2
+        exit 1
+    }
+fi
+
+server_ld_library_path="$server_bin_dir"
+attacker_ld_library_path="$attacker_bin_dir"
+docker_openssl_args=()
+docker_ld_library_path=/app
+if [[ -n "$openssl_lib_dir" ]]; then
+    server_ld_library_path="$server_ld_library_path:$openssl_lib_dir"
+    attacker_ld_library_path="$attacker_ld_library_path:$openssl_lib_dir"
+    docker_openssl_args=(-v "$openssl_lib_dir:/openssl-lib:ro")
+    docker_ld_library_path=/app:/openssl-lib
+fi
+
+LD_LIBRARY_PATH="$server_ld_library_path" openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "$output_dir/server.key" \
     -out "$output_dir/server.crt" \
     -days 1 -subj '/CN=localhost' \
@@ -33,7 +59,7 @@ cat >"$output_dir/Dockerfile.runtime" <<'DOCKER'
 FROM ubuntu:24.04
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-       ca-certificates libssl3t64 libatomic1 \
+       ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 DOCKER
 
@@ -55,7 +81,7 @@ legitimate_check() {
     local sequence=$2
     local log="$output_dir/${phase}-legitimate-${sequence}.log"
     set +e
-    timeout 8s env LD_LIBRARY_PATH="$server_bin_dir" \
+    timeout 8s env LD_LIBRARY_PATH="$server_ld_library_path" \
         "$server_bin" -client -unsecure -target:localhost \
         >"$log" 2>&1
     local rc=$?
@@ -84,8 +110,9 @@ run_phase() {
         --memory "$memory_limit" \
         --memory-swap "$memory_limit" \
         --pids-limit 128 \
-        -e LD_LIBRARY_PATH=/app \
+        -e LD_LIBRARY_PATH="$docker_ld_library_path" \
         -v "$server_bin_dir:/app:ro" \
+        "${docker_openssl_args[@]}" \
         -v "$output_dir:/evidence" \
         msquic-ack-runtime:20261210 \
         bash -lc "set -o pipefail; tail -f /dev/null | /app/quicsample -server -cert_file:/evidence/server.crt -key_file:/evidence/server.key" \
@@ -96,7 +123,7 @@ run_phase() {
         if grep -Fq 'Press Enter to exit' "$server_log"; then
             break
         fi
-        if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" != "true" ]]; then
+        if [[ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || echo false)" != "true" ]]; then
             break
         fi
         sleep 1
@@ -118,12 +145,12 @@ run_phase() {
             client_log="$output_dir/${phase}-client-1.log"
         fi
         if [[ "$suppress" = "1" ]]; then
-            env LD_LIBRARY_PATH="$attacker_bin_dir" MSQUIC_RESEARCH_SUPPRESS_ACKS=1 \
+            env LD_LIBRARY_PATH="$attacker_ld_library_path" MSQUIC_RESEARCH_SUPPRESS_ACKS=1 \
                 timeout "${duration}s" \
                 "$attacker_bin" -client -unsecure -target:localhost -keep_alive_ms:1 \
                 >"$client_log" 2>&1 &
         else
-            env LD_LIBRARY_PATH="$attacker_bin_dir" \
+            env LD_LIBRARY_PATH="$attacker_ld_library_path" \
                 timeout "${duration}s" \
                 "$attacker_bin" -client -unsecure -target:localhost -keep_alive_ms:1 \
                 >"$client_log" 2>&1 &
@@ -170,10 +197,10 @@ run_phase() {
     docker rm -f "$container" >/dev/null 2>&1 || true
 }
 
-printf 'memory_limit=%s\nclients=%s\nduration=%s\nhealth_interval=%s\n' \
-    "$memory_limit" "$client_count" "$duration" "$health_interval" \
+printf 'memory_limit=%s\nclients=%s\nduration=%s\nhealth_interval=%s\nopenssl_root=%s\nopenssl_lib_dir=%s\n' \
+    "$memory_limit" "$client_count" "$duration" "$health_interval" "$openssl_root" "$openssl_lib_dir" \
     >"$output_dir/configuration.txt"
-ldd "$server_bin" >"$output_dir/server-ldd.txt"
+LD_LIBRARY_PATH="$server_ld_library_path" ldd "$server_bin" >"$output_dir/server-ldd.txt"
 
 run_phase control 0
 sleep 3
