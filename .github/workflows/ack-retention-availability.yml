@@ -1,0 +1,94 @@
+name: MsQuic ACK-retention availability uplift
+
+on:
+  push:
+    branches:
+      - research/ack-retention-availability-20261210
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-availability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Prepare clean server and patched peer trees
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/msquic-server"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/msquic-attacker"
+          cp -a submodules "$RUNNER_TEMP/msquic-server/"
+          cp -a submodules "$RUNNER_TEMP/msquic-attacker/"
+          cd "$RUNNER_TEMP/msquic-attacker"
+          git init -q
+          git apply "$GITHUB_WORKSPACE/.validation/ack-attacker.patch"
+
+      - name: Build unmodified server and patched peer
+        run: |
+          set -euo pipefail
+          for tree in "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"; do
+            cmake -S "$tree" -B "$tree/build-release" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DQUIC_BUILD_TEST=OFF \
+              -DQUIC_BUILD_TOOLS=ON \
+              -DQUIC_BUILD_SHARED=ON \
+              -DQUIC_TLS_LIB=openssl \
+              -DQUIC_USE_EXTERNAL_OPENSSL=ON
+            cmake --build "$tree/build-release" -j2 --target quicsample
+          done
+
+      - name: Run matched control and memory-limited attack
+        id: replay
+        continue-on-error: true
+        env:
+          MSQUIC_RESEARCH_MEMORY_LIMIT: 80m
+          MSQUIC_RESEARCH_CLIENTS: 20
+          MSQUIC_RESEARCH_DURATION: 75
+          MSQUIC_RESEARCH_HEALTH_INTERVAL: 5
+        run: |
+          set +e
+          bash .validation/run-ack-availability.sh \
+            "$RUNNER_TEMP/msquic-server" \
+            "$RUNNER_TEMP/msquic-attacker" \
+            "$GITHUB_WORKSPACE/evidence-ack-availability"
+          status=$?
+          echo "runner_exit=$status" | tee evidence-ack-availability/runner-exit.txt
+          exit "$status"
+
+      - name: Preserve validation evidence
+        if: always()
+        run: |
+          mkdir -p evidence-ack-availability
+          {
+            echo "TARGET_REVISION=$(git rev-parse HEAD^)"
+            echo "VALIDATION_COMMIT=$(git rev-parse HEAD)"
+            echo "SERVER_TREE=unmodified pinned source"
+            echo "ATTACKER_TREE=pinned source plus .validation/ack-attacker.patch"
+            echo "CLAIM_GATE=A:H only if matched control remains serviceable and attack is OOM-killed after legitimate success"
+          } > evidence-ack-availability/provenance.txt
+          cat evidence-ack-availability/verdict.txt 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: msquic-ack-availability-evidence
+          path: evidence-ack-availability
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Enforce uplift gate
+        if: always()
+        run: |
+          test -f evidence-ack-availability/verdict.txt
+          grep -Fx 'CONTROL_OK=true' evidence-ack-availability/verdict.txt
+          grep -Fx 'ATTACK_OOM=true' evidence-ack-availability/verdict.txt
+          grep -Fx 'ATTACK_SERVICE_LOSS=true' evidence-ack-availability/verdict.txt
+          grep -Fx 'SUPPORTS_A_H=true' evidence-ack-availability/verdict.txt
