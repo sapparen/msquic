@@ -1,0 +1,164 @@
+name: LastConnection UAF strengthening research
+
+on:
+  push:
+    branches:
+      - research/lastconnection-strengthening-20261211
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-strengthening-paths:
+    name: Validate bounded UAF strengthening paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/microsoft/msquic/linux-build-xcomp:ubuntu-24.04-cross
+
+    steps:
+      - name: Checkout research branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set workspace ownership and Git safety
+        shell: bash
+        run: |
+          chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Apply baseline reproducer and bounded strengthening instrumentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git merge-base --is-ancestor 52cd4a7521c767edb4f94407e45c4f8db59e017d HEAD
+          git apply --check .validation/uaf-reproducer.patch
+          git apply .validation/uaf-reproducer.patch
+          python3 .validation/inject-uaf-strengthening.py
+          git diff --check
+          git diff > evidence/applied-research.diff
+          git rev-parse HEAD > evidence/research-branch-head.txt
+          printf '%s\n' 52cd4a7521c767edb4f94407e45c4f8db59e017d > evidence/pinned-upstream.txt
+
+      - name: Prepare official MsQuic build environment
+        shell: pwsh
+        run: scripts/prepare-machine.ps1 -ForContainerBuild -Tls quictls
+
+      - name: Build release test binary
+        shell: pwsh
+        run: scripts/build.ps1 -Config Release -Platform linux -Arch x64 -Tls quictls -DisablePerf -OneBranch
+
+      - name: Record binary identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$GITHUB_WORKSPACE/artifacts/bin/linux/x64_Release_quictls/msquictest"
+          test -x "$BIN"
+          echo "MSQUIC_TEST_BIN=$BIN" >> "$GITHUB_ENV"
+          sha256sum "$BIN" | tee evidence/msquictest.sha256
+          ldd "$BIN" | tee evidence/msquictest-ldd.txt
+          "$BIN" --gtest_list_tests | grep -F 'AutoAcceptLastConnectionAfterPeerShutdown' | tee evidence/test-registration.txt
+
+      - name: Run baseline and matched controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILTER='Basic.AutoAcceptLastConnectionAfterPeerShutdown'
+
+          set +e
+          "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no > evidence/baseline-crash.log 2>&1
+          baseline_status=$?
+          set -e
+          printf 'BASELINE_EXIT=%s\n' "$baseline_status" | tee evidence/baseline-status.txt
+          test "$baseline_status" -eq 139
+
+          MSQUIC_RESEARCH_ACCESS_BEFORE_SHUTDOWN=1 \
+            "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no \
+            2>&1 | tee evidence/control-before.log
+
+          MSQUIC_RESEARCH_CLEAR_LAST_CONNECTION=1 \
+            "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no \
+            2>&1 | tee evidence/control-clear.log
+
+      - name: Test immediate same-type heap reuse and stale-pointer read
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILTER='Basic.AutoAcceptLastConnectionAfterPeerShutdown'
+          observed=0
+          : > evidence/reuse-read-attempts.txt
+          for attempt in $(seq 1 10); do
+            log="evidence/reuse-read-${attempt}.log"
+            set +e
+            env MALLOC_ARENA_MAX=1 \
+                GLIBC_TUNABLES=glibc.malloc.tcache_count=64 \
+                MSQUIC_RESEARCH_HEAP_REUSE=1 \
+                "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no \
+                > "$log" 2>&1
+            status=$?
+            set -e
+            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/reuse-read-attempts.txt
+            cat "$log"
+            test "$status" -eq 0
+            if grep -Fq '[REUSE-OBSERVED]' "$log" && grep -Fq '[REUSE-READ]' "$log"; then
+              observed=1
+              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/reuse-read-result.txt
+              break
+            fi
+          done
+          printf 'REUSE_READ_OBSERVED=%s\n' "$observed" | tee -a evidence/reuse-read-result.txt
+
+      - name: Test stale-pointer shutdown of replacement connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILTER='Basic.AutoAcceptLastConnectionAfterPeerShutdown'
+          observed=0
+          : > evidence/reuse-shutdown-attempts.txt
+          for attempt in $(seq 1 10); do
+            log="evidence/reuse-shutdown-${attempt}.log"
+            set +e
+            env MALLOC_ARENA_MAX=1 \
+                GLIBC_TUNABLES=glibc.malloc.tcache_count=64 \
+                MSQUIC_RESEARCH_HEAP_REUSE=1 \
+                MSQUIC_RESEARCH_HEAP_REUSE_SHUTDOWN=1 \
+                "$MSQUIC_TEST_BIN" --gtest_filter="$FILTER" --gtest_color=no \
+                > "$log" 2>&1
+            status=$?
+            set -e
+            printf 'attempt=%s exit=%s\n' "$attempt" "$status" | tee -a evidence/reuse-shutdown-attempts.txt
+            cat "$log"
+            test "$status" -eq 0
+            if grep -Fq '[REUSE-OBSERVED]' "$log" && grep -Fq '[REUSE-IMPACT]' "$log"; then
+              observed=1
+              printf 'observed_attempt=%s\n' "$attempt" | tee evidence/reuse-shutdown-result.txt
+              break
+            fi
+          done
+          printf 'REUSE_SHUTDOWN_OBSERVED=%s\n' "$observed" | tee -a evidence/reuse-shutdown-result.txt
+
+      - name: Summarize objective result boundary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo 'BASELINE_CVSS=7.5'
+            echo 'BASELINE_VECTOR=CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H'
+            echo 'BASELINE_REACH=R4_MULTI_INSTANCE'
+            cat evidence/baseline-status.txt 2>/dev/null || true
+            tail -n 1 evidence/reuse-read-result.txt 2>/dev/null || echo 'REUSE_READ_OBSERVED=unknown'
+            tail -n 1 evidence/reuse-shutdown-result.txt 2>/dev/null || echo 'REUSE_SHUTDOWN_OBSERVED=unknown'
+            echo 'CLAIM_BOUNDARY=Heap reuse may strengthen cross-connection availability evidence, but does not by itself establish confidentiality, integrity, scope change, R5, or a higher CVSS Base score.'
+          } | tee evidence/objective-result.txt
+
+      - name: Upload raw research evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lastconnection-strengthening-evidence
+          path: evidence
+          if-no-files-found: error
