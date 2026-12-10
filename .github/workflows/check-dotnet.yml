@@ -1,37 +1,141 @@
-name: CheckDotnet
+name: MsQuic isolated revalidation
 
 on:
   push:
     branches:
-    - main
-    - release/*
-  pull_request:
-    branches:
-    - main
-    - release/*
+      - validation/msquic-replay-20261210
+  workflow_dispatch:
 
-permissions: read-all
+permissions:
+  contents: read
 
 jobs:
-  validate:
-    permissions:
-      contents: read # for actions/checkout to fetch code
-    name: Validate
-    runs-on: windows-latest
+  uaf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-    - name: Setup .NET
-      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-      with:
-        dotnet-version: 10.0.x
-    - name: Checkout repository
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Prepare Machine
-      run: scripts/prepare-machine.ps1
-      shell: pwsh
-    - name: Run DotNet Update
-      run: scripts/generate-dotnet.ps1
-      shell: pwsh
-    - name: Check for Changes
-      run: |
-        git add .
-        git --no-pager diff --exit-code HEAD
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Apply isolated UAF test
+        run: git apply .validation/uaf-reproducer.patch
+      - name: Build ordinary release test
+        run: |
+          cmake -S . -B build-uaf-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF
+          cmake --build build-uaf-release -j2 --target msquictest
+      - name: Confirm release crash and pre-shutdown control
+        run: |
+          mkdir -p evidence-uaf
+          set +e
+          ./build-uaf-release/bin/Release/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > evidence-uaf/release-positive.txt 2>&1
+          status=$?
+          set -e
+          echo "$status" > evidence-uaf/release-exit-status.txt
+          test "$status" = 139
+          MSQUIC_RESEARCH_ACCESS_BEFORE_SHUTDOWN=1 \
+            ./build-uaf-release/bin/Release/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > evidence-uaf/release-before-shutdown-control.txt 2>&1
+      - name: Build sanitizer confirmation
+        run: |
+          cmake -S . -B build-uaf-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF \
+            -DQUIC_ENABLE_ASAN=ON \
+            -DQUIC_ENABLE_UBSAN=ON
+          cmake --build build-uaf-asan -j2 --target msquictest
+      - name: Confirm UAF and invalidation control
+        run: |
+          set +e
+          ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            ./build-uaf-asan/bin/Debug/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > evidence-uaf/asan-positive.txt 2>&1
+          status=$?
+          set -e
+          echo "$status" > evidence-uaf/asan-exit-status.txt
+          grep -F 'AddressSanitizer: heap-use-after-free' evidence-uaf/asan-positive.txt
+          grep -F 'MsQuicConnection::GetStatistics' evidence-uaf/asan-positive.txt
+          grep -F 'MsQuicConnection::MsQuicCallback' evidence-uaf/asan-positive.txt
+          grep -F 'MsQuicAutoAcceptListener::ListenerCallback' evidence-uaf/asan-positive.txt
+          MSQUIC_RESEARCH_CLEAR_LAST_CONNECTION=1 \
+            ./build-uaf-asan/bin/Debug/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > evidence-uaf/clear-pointer-control.txt 2>&1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msquic-uaf-revalidation
+          path: evidence-uaf
+          if-no-files-found: error
+          retention-days: 14
+
+  ack-retention:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Prepare clean server and patched peer trees
+        run: |
+          mkdir -p "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/msquic-server"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/msquic-attacker"
+          cp -a submodules "$RUNNER_TEMP/msquic-server/"
+          cp -a submodules "$RUNNER_TEMP/msquic-attacker/"
+          cd "$RUNNER_TEMP/msquic-attacker"
+          git init -q
+          git apply "$GITHUB_WORKSPACE/.validation/ack-attacker.patch"
+      - name: Build unmodified server and patched peer
+        run: |
+          for tree in "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"; do
+            cmake -S "$tree" -B "$tree/build-release" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DQUIC_BUILD_TEST=OFF \
+              -DQUIC_BUILD_TOOLS=ON \
+              -DQUIC_BUILD_SHARED=ON \
+              -DQUIC_TLS_LIB=openssl \
+              -DQUIC_USE_EXTERNAL_OPENSSL=ON
+            cmake --build "$tree/build-release" -j2 --target quicsample
+          done
+      - name: Run bounded remote-growth replay
+        run: |
+          python3 .validation/run-ack-replay.py \
+            "$RUNNER_TEMP/msquic-server" \
+            "$RUNNER_TEMP/msquic-attacker" \
+            "$GITHUB_WORKSPACE/evidence-ack"
+      - name: Validate monotonic attacker-controlled growth
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          rows=[]
+          for line in Path('evidence-ack/metrics.tsv').read_text().splitlines()[1:]:
+              t,rss,data=map(int,line.split('\t'))
+              rows.append((t,rss,data))
+          assert len(rows) >= 6, rows
+          assert all(rows[i+1][1] > rows[i][1] for i in range(len(rows)-1)), rows
+          growth=rows[-1][1]-rows[0][1]
+          assert growth > 25000, growth
+          print('RSS_GROWTH_KB', growth)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msquic-ack-revalidation
+          path: evidence-ack
+          if-no-files-found: error
+          retention-days: 14
