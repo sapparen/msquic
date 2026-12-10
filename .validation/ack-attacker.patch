@@ -1,0 +1,81 @@
+diff --git a/src/core/ack_tracker.c b/src/core/ack_tracker.c
+index 1b40e0fc6..d9455c7a9 100644
+--- a/src/core/ack_tracker.c
++++ b/src/core/ack_tracker.c
+@@ -296,6 +296,17 @@ QuicAckTrackerAckFrameEncode(
+ {
+     CXPLAT_DBG_ASSERT(QuicAckTrackerHasPacketsToAck(Tracker));
+ 
++    if (QuicConnIsClient(Builder->Connection) &&
++        getenv("MSQUIC_RESEARCH_SUPPRESS_ACKS") != NULL) {
++        static uint64_t SuppressionStartTimeMs;
++        const uint64_t TimeNowMs = CxPlatTimeMs64();
++        if (SuppressionStartTimeMs == 0) {
++            SuppressionStartTimeMs = TimeNowMs;
++        } else if (CxPlatTimeDiff64(SuppressionStartTimeMs, TimeNowMs) >= 3000) {
++            return TRUE;
++        }
++    }
++
+     const uint64_t Timestamp = CxPlatTimeUs64();
+     const uint64_t AckDelay =
+         CxPlatTimeDiff64(Tracker->LargestPacketNumberRecvTime, Timestamp)
+diff --git a/src/tools/sample/sample.c b/src/tools/sample/sample.c
+index 564b63040..7d1348cd9 100644
+--- a/src/tools/sample/sample.c
++++ b/src/tools/sample/sample.c
+@@ -920,7 +920,8 @@ ClientConnectionCallback(
+ BOOLEAN
+ ClientLoadConfiguration(
+-    BOOLEAN Unsecure
++    BOOLEAN Unsecure,
++    uint32_t KeepAliveIntervalMs
+     )
+ {
+     QUIC_SETTINGS Settings = {0};
+@@ -929,6 +930,10 @@ ClientLoadConfiguration(
+     //
+     Settings.IdleTimeoutMs = IdleTimeoutMs;
+     Settings.IsSet.IdleTimeoutMs = TRUE;
++    if (KeepAliveIntervalMs != 0) {
++        Settings.KeepAliveIntervalMs = KeepAliveIntervalMs;
++        Settings.IsSet.KeepAliveIntervalMs = TRUE;
++    }
+ 
+     //
+     // Configures a default client configuration, optionally disabling
+@@ -973,10 +978,17 @@ RunClient(
+     _In_reads_(argc) _Null_terminated_ char* argv[]
+     )
+ {
++    uint32_t KeepAliveIntervalMs = 0;
++    const char* KeepAliveIntervalValue = GetValue(argc, argv, "keep_alive_ms");
++    if (KeepAliveIntervalValue != NULL) {
++        KeepAliveIntervalMs = (uint32_t)strtoul(KeepAliveIntervalValue, NULL, 10);
++    }
+     //
+     // Load the client configuration based on the "unsecure" command line option.
+     //
+-    if (!ClientLoadConfiguration(GetFlag(argc, argv, "unsecure"))) {
++    if (!ClientLoadConfiguration(
++            GetFlag(argc, argv, "unsecure"),
++            KeepAliveIntervalMs)) {
+         return;
+     }
+ 
+@@ -1055,7 +1067,14 @@ RunMultiClient(
+     //
+     // Load the client configuration based on the "unsecure" command line option.
+     //
+-    if (!ClientLoadConfiguration(GetFlag(argc, argv, "unsecure"))) {
++    uint32_t KeepAliveIntervalMs = 0;
++    const char* KeepAliveIntervalValue = GetValue(argc, argv, "keep_alive_ms");
++    if (KeepAliveIntervalValue != NULL) {
++        KeepAliveIntervalMs = (uint32_t)strtoul(KeepAliveIntervalValue, NULL, 10);
++    }
++    if (!ClientLoadConfiguration(
++            GetFlag(argc, argv, "unsecure"),
++            KeepAliveIntervalMs)) {
+         return;
+     }
+     QUIC_STATUS Status = QUIC_STATUS_SUCCESS;
